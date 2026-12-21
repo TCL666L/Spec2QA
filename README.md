@@ -6,6 +6,26 @@ Spec2QA 是我独立设计与开发的 AI 自动化测试与质量评测平台�
 
 ![Spec2QA V2.5 工作台](docs/images/workbench.png)
 
+## 功能演示
+
+### 1. 用例生成与人工审核
+
+![用例步骤、预期结果与需求引用](docs/images/case-review.png)
+
+### 2. 浏览器执行与缺陷证据
+
+DemoShop缺陷版中，正确登录后预期进入商品搜索页（/products），实际跳转至购物车（/cart），URL断言失败。
+
+![Playwright记录的登录跳转断言](docs/images/run-evidence.png)
+
+### 3. 飞书报告回传
+
+另一次密码边界用例执行通过后，飞书机器人回传了Word测试报告和Excel测试明细。
+
+![飞书机器人回传两份测试附件](docs/images/feishu-report.png)
+
+[查看更多截图：需求追溯、用例评审与Agent评测](docs/SHOWCASE.md)
+
 ## 核心功能
 
 | 能力 | 可以做什么 |
