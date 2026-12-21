@@ -1,0 +1,14 @@
+{
+  "format": "Spec2QA V2.2 offline functional oracle",
+  "normal": "http://127.0.0.1:8765/login",
+  "faulty": "http://127.0.0.1:8767/login",
+  "required_checks": {
+    "LOGIN-VALID": {"normal": "passed", "faulty": "failed", "defect": "DEMO-WRONG-DESTINATION"},
+    "LOGIN-WRONG": {"normal": "passed", "faulty": "failed", "defect": "DEMO-WRONG-FEEDBACK"},
+    "LOGIN-REQUIRED": {"normal": "passed", "faulty": "passed"},
+    "LOGIN-05": {"normal": "passed", "faulty": "failed", "defect": "DEMO-WRONG-LENGTH-FEEDBACK"},
+    "LOGIN-06": {"normal": "passed", "faulty": "passed"},
+    "LOGIN-12": {"normal": "passed", "faulty": "passed"},
+    "LOGIN-13": {"normal": "passed", "faulty": "failed", "defect": "DEMO-WRONG-LENGTH-FEEDBACK"}
+  }
+}

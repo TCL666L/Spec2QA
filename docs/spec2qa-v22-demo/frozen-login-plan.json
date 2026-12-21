@@ -1,0 +1,284 @@
+{
+  "cases": [
+    {
+      "id": "LOGIN-VALID",
+      "steps": [
+        {
+          "op": "fill",
+          "selector": "#username",
+          "value": "demo_tester",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "fill",
+          "selector": "#password",
+          "value": "Demo123",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "submit",
+          "selector": "#login-button",
+          "value": "",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        }
+      ],
+      "assertions": [
+        {
+          "op": "url",
+          "selector": "",
+          "expected": "/products",
+          "timeout_ms": 2000
+        },
+        {
+          "op": "text",
+          "selector": "#products-title",
+          "expected": "商品搜索",
+          "timeout_ms": 2000
+        }
+      ]
+    },
+    {
+      "id": "LOGIN-WRONG",
+      "steps": [
+        {
+          "op": "fill",
+          "selector": "#username",
+          "value": "demo_tester",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "fill",
+          "selector": "#password",
+          "value": "WrongPass",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "submit",
+          "selector": "#login-button",
+          "value": "",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        }
+      ],
+      "assertions": [
+        {
+          "op": "url",
+          "selector": "",
+          "expected": "/login",
+          "timeout_ms": 2000
+        },
+        {
+          "op": "text",
+          "selector": "#login-status",
+          "expected": "账号或密码错误。",
+          "timeout_ms": 2000
+        }
+      ]
+    },
+    {
+      "id": "LOGIN-REQUIRED",
+      "steps": [
+        {
+          "op": "fill",
+          "selector": "#username",
+          "value": "demo_tester",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "clear",
+          "selector": "#password",
+          "value": "",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "submit",
+          "selector": "#login-button",
+          "value": "",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        }
+      ],
+      "assertions": [
+        {
+          "op": "url",
+          "selector": "",
+          "expected": "/login",
+          "timeout_ms": 2000
+        },
+        {
+          "op": "text",
+          "selector": "#login-status",
+          "expected": "请输入用户名和密码。",
+          "timeout_ms": 2000
+        }
+      ]
+    },
+    {
+      "id": "LOGIN-05",
+      "steps": [
+        {
+          "op": "fill",
+          "selector": "#username",
+          "value": "demo_tester",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "fill",
+          "selector": "#password",
+          "value": "Abc12",
+          "boundary_input": true,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "submit",
+          "selector": "#login-button",
+          "value": "",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        }
+      ],
+      "assertions": [
+        {
+          "op": "url",
+          "selector": "",
+          "expected": "/login",
+          "timeout_ms": 2000
+        },
+        {
+          "op": "text",
+          "selector": "#login-status",
+          "expected": "密码长度必须为 6 至 12 字符。",
+          "timeout_ms": 2000
+        }
+      ]
+    },
+    {
+      "id": "LOGIN-06",
+      "steps": [
+        {
+          "op": "fill",
+          "selector": "#username",
+          "value": "demo_tester",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "fill",
+          "selector": "#password",
+          "value": "A12345",
+          "boundary_input": true,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "submit",
+          "selector": "#login-button",
+          "value": "",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        }
+      ],
+      "assertions": [
+        {
+          "op": "url",
+          "selector": "",
+          "expected": "/login",
+          "timeout_ms": 2000
+        },
+        {
+          "op": "text",
+          "selector": "#login-status",
+          "expected": "账号或密码错误。",
+          "timeout_ms": 2000
+        }
+      ]
+    },
+    {
+      "id": "LOGIN-12",
+      "steps": [
+        {
+          "op": "fill",
+          "selector": "#username",
+          "value": "demo_tester",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "fill",
+          "selector": "#password",
+          "value": "Abc123456789",
+          "boundary_input": true,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "submit",
+          "selector": "#login-button",
+          "value": "",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        }
+      ],
+      "assertions": [
+        {
+          "op": "url",
+          "selector": "",
+          "expected": "/login",
+          "timeout_ms": 2000
+        },
+        {
+          "op": "text",
+          "selector": "#login-status",
+          "expected": "账号或密码错误。",
+          "timeout_ms": 2000
+        }
+      ]
+    },
+    {
+      "id": "LOGIN-13",
+      "steps": [
+        {
+          "op": "fill",
+          "selector": "#username",
+          "value": "demo_tester",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "fill",
+          "selector": "#password",
+          "value": "Abc1234567890",
+          "boundary_input": true,
+          "timeout_ms": 3000
+        },
+        {
+          "op": "submit",
+          "selector": "#login-button",
+          "value": "",
+          "boundary_input": false,
+          "timeout_ms": 3000
+        }
+      ],
+      "assertions": [
+        {
+          "op": "url",
+          "selector": "",
+          "expected": "/login",
+          "timeout_ms": 2000
+        },
+        {
+          "op": "text",
+          "selector": "#login-status",
+          "expected": "密码长度必须为 6 至 12 字符。",
+          "timeout_ms": 2000
+        }
+      ]
+    }
+  ]
+}

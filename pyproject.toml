@@ -1,0 +1,31 @@
+[project]
+name = "agentflow"
+version = "2.5.0"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "aiosqlite==0.22.1",
+    "browser-use==0.13.14",
+    "chromadb==1.5.5",
+    "fastapi==0.135.1",
+    "httpx==0.28.1",
+    "langchain-chroma==1.1.0",
+    "langchain-openai==1.7.2",
+    "langchain-text-splitters==1.1.0",
+    "langgraph==1.0.10",
+    "lark-oapi==1.9.0",
+    "onnxruntime==1.23.2",
+    "openpyxl==3.1.5",
+    "pydantic==2.13.5",
+    "pydantic-settings==2.15.0",
+    "pypdf==6.16.2",
+    "python-docx==1.2.0",
+    "tokenizers==0.22.2",
+    "uvicorn==0.41.0",
+]
+
+[dependency-groups]
+dev = ["playwright==1.61.0", "pytest==9.0.2"]
+
+[tool.pytest.ini_options]
+pythonpath = ["backend"]
+testpaths = ["tests"]

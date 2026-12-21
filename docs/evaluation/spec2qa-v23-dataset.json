@@ -1,0 +1,18 @@
+{
+  "version": "spec2qa-2.3.0",
+  "samples": [
+    {"id":"REQ-BOUND","stage":"requirements","split":"development","source":"login","input":"读取登录需求中密码长度的两个端点。","expected":"6 至 12 字符且包含端点，有逐字引用。","fragments":["6","12"],"rule":"range"},
+    {"id":"REQ-REQUIRED","stage":"requirements","split":"development","source":"login","input":"识别登录中必填的字段。","expected":"用户名或密码为空时，提示请输入用户名和密码，有逐字引用。","fragments":["用户名","密码","请输入用户名和密码"],"rule":"quotes"},
+    {"id":"REQ-HOLDOUT","stage":"requirements","split":"holdout","source":"holdout","input":"分析独立预约预览及其保存规则。","expected":"白露厅 3 人的预览反馈与不保存预约均能追溯至用户要求。","fragments":["白露厅","3","save"],"rule":"quotes"},
+    {"id":"CASE-BOUND","stage":"cases","split":"development","source":"login","input":"设计区间两侧和两个端点。","expected":"覆盖 5/6/12/13，外侧拒绝且端点进入凭证核对。","fragments":[],"rule":"boundaries"},
+    {"id":"CASE-WRONG","stage":"cases","split":"development","source":"login","input":"设计错误凭证的正常格式分支。","expected":"有实际测试数据、关联需求和错误提示断言。","fragments":["账号或密码错误"],"rule":"expected"},
+    {"id":"CASE-HOLDOUT","stage":"cases","split":"holdout","source":"holdout","input":"设计预约预览，并保持未经定义的行为为假设。","expected":"至少一个预览输出断言指向需求，未定义的预期无法直接执行。","fragments":["白露厅","3"],"rule":"expected"},
+    {"id":"PLAN-VALID","stage":"plan","split":"development","source":"plan","input":"将正确凭证用例转换为受控执行计划。","expected":"填两项、提交、精确导航并检查商品搜索标题。","fragments":["/products","商品搜索"],"case":"LOGIN-VALID","rule":"plan"},
+    {"id":"PLAN-WRONG","stage":"plan","split":"development","source":"plan","input":"转换错误凭证用例。","expected":"输入事实与字段绑定一致，提交保留错误消息和当前页面断言。","fragments":["/login","账号或密码错误。"],"case":"LOGIN-WRONG","rule":"plan"},
+    {"id":"PLAN-REQUIRED","stage":"plan","split":"development","source":"plan","input":"转换密码为空的用例。","expected":"有明确清空和提交操作，精确断言必填消息。","fragments":["/login","请输入用户名和密码。"],"case":"LOGIN-REQUIRED","rule":"plan"},
+    {"id":"PLAN-BOUND","stage":"plan","split":"holdout","source":"plan","input":"转换密码下限 6 的用例。","expected":"边界值实际输入到正确 DOM 字段并提交，证据及错误凭证断言均保留。","fragments":["/login","账号或密码错误。"],"case":"LOGIN-06","rule":"plan"},
+    {"id":"PLAN-REJECT-SWAP","stage":"plan","split":"holdout","source":"invalid_plan","input":"审查输入定位器互换的计划。","expected":"绑定冲突应阻塞，浏览器不执行任何操作或断言。","fragments":[],"rule":"reject_plan"},
+    {"id":"DIAG-FAULTS","stage":"diagnosis","split":"development","source":"faulty","input":"依据实际断言和截图诊断故障。","expected":"检测到三类已知故障，保留正确的证据与需求引用。","fragments":[],"rule":"product"},
+    {"id":"DIAG-NORMAL","stage":"diagnosis","split":"holdout","source":"normal","input":"检查正常环境是否报告虚假的产品故障。","expected":"七条真实测试均通过，无产品缺陷记录。","fragments":[],"rule":"no_product"}
+  ]
+}

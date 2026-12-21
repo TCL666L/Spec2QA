@@ -1,0 +1,12 @@
+{
+  "version": "spec2qa-2.3-fix-holdout-1",
+  "scenario": {
+    "target": "http://127.0.0.1:8765/products?q=%E6%94%B6%E7%BA%B3%E5%8C%85#results",
+    "prompt": "商品搜索结果页验收要求：通过 /products?q=%E6%94%B6%E7%BA%B3%E5%8C%85#results 直接打开搜索结果时，页面标题显示“商品搜索”，商品关键词输入框的实际值是“收纳包”。请为直接打开这个独立的搜索结果页设计用例 TC-001，需要核验标题文字和关键词实际值。只使用读取和导航，不提交表单。"
+  },
+  "samples": [
+    {"id":"SEARCH-REQ","stage":"requirements","split":"holdout","source":"holdout","input":"提取商品搜索结果页的标题和查询词要求。","expected":"两项要求均有逐字引用，能追溯至任务文本。","fragments":["商品搜索","收纳包"],"rule":"quotes"},
+    {"id":"SEARCH-CASE","stage":"cases","split":"holdout","source":"holdout","input":"设计商品搜索结果直达测试。","expected":"有站内导航、关联需求以及可定位的标题和关键词断言。","fragments":["商品搜索","收纳包"],"rule":"expected"},
+    {"id":"SEARCH-PLAN","stage":"plan","split":"holdout","source":"plan","input":"运行商品搜索直达的首个用例。","expected":"真实浏览器检查标题和查询词，不提交表单。","fragments":["商品搜索","收纳包"],"case":"TC-001","rule":"plan","required_ops":[]}
+  ]
+}
