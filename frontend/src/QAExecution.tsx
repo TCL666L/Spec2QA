@@ -3,20 +3,22 @@ import { Play } from 'lucide-react'
 import { formatTime, isTerminal, request, statusLabel } from './api'
 import type { Task, TaskEvent } from './api'
 
-type CaseStatus = 'passed' | 'failed' | 'error' | 'skipped'
-type CasePlan = { id: string; steps: unknown[]; assertions: unknown[]; issues: string[] }
+type CaseStatus = 'passed' | 'failed' | 'error' | 'skipped' | 'observed'
+type CasePlan = { id: string; steps: unknown[]; assertions: unknown[]; issues: string[]; observation_only?: boolean }
 type Plan = { id: string; target: string; version: number; cases: CasePlan[]; origin: 'manual' | 'model' }
 type PlanLink = { id: string; origin: Plan['origin']; created_at: string }
 type RunLink = { id: string; plan_id: string; target: string; status: Task['status']; created_at: string; stats: Record<CaseStatus, number> }
-type Check = { op: string; expected: string; actual: string; passed: boolean }
-type Row = { id: string; title: string; status: CaseStatus; elapsed_ms: number; url: string; reason: string;
+type CollectionItem = { name: string; price: string }
+type Check = { op: string; expected: string; actual: string; passed: boolean;
+  collection?: { items: CollectionItem[] }; collection_actual?: { items: CollectionItem[]; notices: string[] } }
+type Row = { id: string; title: string; status: CaseStatus; elapsed_ms: number; url: string; reason: string; observation?: string;
   checks: Check[]; screenshots: number[]; steps: { op: string; status: string; actual?: string }[] }
 type Diagnostic = { id: string; case_ids: string[]; category: string; severity: string; reason: string; screenshot?: number;
   requirements: { id: string; quote: string; locator: string }[]; check: Check; steps: string[] }
 type Run = { id: string; target: string; plan_id: string; task: Task; stats: Record<CaseStatus, number>;
   results: Row[]; diagnostics: Diagnostic[]; comparison?: { id: string; before: CaseStatus; after: CaseStatus }[] }
 
-const labels: Record<CaseStatus, string> = { passed: '通过', failed: '断言失败', error: '执行错误', skipped: '阻塞或跳过' }
+const labels: Record<CaseStatus, string> = { passed: '通过', failed: '断言失败', error: '执行错误', skipped: '阻塞或跳过', observed: '观察完成' }
 const categories: Record<string, string> = { product: '软件缺陷', script: '脚本或定位问题', environment: '环境异常', unclear: '待人工判断' }
 
 type Props = { taskId: string; version: number; confirmed: boolean; target: string; cases: { id: string; title: string }[] }
@@ -146,7 +148,7 @@ export function QAExecution({ taskId, version, confirmed, target, cases }: Props
         <button className="button secondary" onClick={() => setDraft(JSON.stringify({ cases: plan.cases.map(({id, steps, assertions}) => ({id, steps, assertions})) }, null, 2))}>编辑计划</button>
       </div>
       {script && <details open><summary>Python 脚本</summary><pre className="qa-script">{script}</pre></details>}
-      {plan.cases.map(item => <details className="qa-case" key={item.id}><summary><strong>{item.id}</strong><small>{item.issues.length ? '待修订' : '校验完成，待执行确认'}</small></summary>
+      {plan.cases.map(item => <details className="qa-case" key={item.id}><summary><strong>{item.id}</strong><small>{item.issues.length ? '待修订' : item.observation_only ? '仅观察，待执行确认' : '校验完成，待执行确认'}</small></summary>
         <pre className="qa-script">{JSON.stringify({ steps: item.steps, assertions: item.assertions }, null, 2)}</pre>
         {item.issues.map(problem => <p key={problem} className="error-text">{problem}</p>)}</details>)}
       <label>执行目标<input value={runTarget} type="url" onChange={e => { setRunTarget(e.target.value); setAuthorized(false) }} /></label>
@@ -155,7 +157,8 @@ export function QAExecution({ taskId, version, confirmed, target, cases }: Props
       {previous && <p className="muted">回归使用原计划及断言。</p>}
       <label><input type="checkbox" checked={reviewed} onChange={e => setReviewed(e.target.checked)} />我已核对测试数据和断言。</label>
       <label><input type="checkbox" checked={authorized} onChange={e => setAuthorized(e.target.checked)} />我已授权访问此测试环境。</label>
-      <label><input type="checkbox" checked={forms} onChange={e => { setForms(e.target.checked); setAuthorized(false) }} />允许提交指定的测试表单。</label>
+      <label><input type="checkbox" checked={forms} disabled={plan.cases.every(item => item.observation_only)}
+        onChange={e => { setForms(e.target.checked); setAuthorized(false) }} />允许提交指定的测试表单。</label>
       <button className="button primary" disabled={!!busy || !!running || !reviewed || !authorized || !runSelection.length} onClick={() => void execute()}>执行选中用例</button>
     </div>}
     {busy && <p role="status">{busy}</p>}
@@ -174,7 +177,15 @@ export function QAExecution({ taskId, version, confirmed, target, cases }: Props
         </div>)}</div></details>
       {run.results.map(row => <details className="qa-case" key={row.id}><summary><strong>{row.id} · {row.title}</strong><small>{labels[row.status]} · {row.elapsed_ms} ms</small></summary>
         <p>{row.url} {row.reason}</p>
-        {row.checks.map((check, i) => <p key={i}>{check.passed ? '通过' : '失败'} · {check.op} · 预期 {check.expected} · 实际 {check.actual}</p>)}
+        {row.observation && <p>{row.observation}</p>}
+        {row.checks.map((check, i) => <div key={i}>
+          <p>{row.status === 'observed' ? '观察比对' : check.passed ? '通过' : '失败'} · {check.op} · 预期 {check.expected} · 实际 {check.actual}</p>
+          {check.collection_actual && <details><summary>逐条目浏览器证据（{check.collection_actual.items.length}）</summary>
+            {!!check.collection?.items.length && <p>预期条目 · {check.collection.items.map(item => [item.name, item.price].filter(Boolean).join(' · ')).join('；')}</p>}
+            {check.collection_actual.items.map((item, index) => <p key={index}>{index + 1}. {item.name || '缺少名称'} · {item.price || '缺少有效价格'}</p>)}
+            {check.collection_actual.notices.map((notice, index) => <p key={index}>实际提示 · {notice}</p>)}
+          </details>}
+        </div>)}
         {row.screenshots.map(index => <a key={index} href={`/api/tasks/${run.id}/screenshots/${index}`} target="_blank" rel="noreferrer">查看截图 {index} </a>)}
       </details>)}
       <h3>缺陷与诊断</h3>

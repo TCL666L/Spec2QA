@@ -3,6 +3,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from agentflow.qa_collections import CollectionEvidence
+
 
 class QAInput(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
@@ -66,21 +68,25 @@ class Observation(BaseModel):
     title: str = ''
     excerpt: str = ''
     elements: list[EvidenceElement] = Field(default_factory=list)
+    collections: list[CollectionEvidence] = Field(default_factory=list)
     screenshot_step: int | None = None
     agent_summary: str = ''
     error: str | None = None
 
 
 class Step(BaseModel):
-    action: Literal['navigate', 'inspect', 'enter', 'select', 'submit', 'assert']
+    action: Literal['navigate', 'inspect', 'enter', 'select', 'submit', 'click', 'assert']
     detail: str = Field(min_length=2, max_length=260)
     element_id: str = Field(default='', max_length=25)
+    value: str | None = Field(default=None, max_length=260)
 
 
 class Expectation(BaseModel):
-    kind: Literal['visible', 'text', 'value', 'validation', 'state']
+    kind: Literal['visible', 'hidden', 'text', 'contains', 'excludes', 'url', 'value', 'validation', 'state',
+                  'item_fields', 'item_set', 'matching_items', 'empty_result']
     detail: str = Field(min_length=2, max_length=300)
     element_id: str = Field(default='', max_length=25)
+    value: str | None = Field(default=None, max_length=300)
 
 
 class BoundaryCheck(BaseModel):

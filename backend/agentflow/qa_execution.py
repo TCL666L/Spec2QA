@@ -7,18 +7,21 @@ from collections import Counter
 from time import monotonic
 from typing import Literal
 from unicodedata import normalize
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from agentflow.core.llm import TaskError
-from agentflow.qa_page import DENIED_WORDS, LAUNCH_ARGS, authorized_url, guarded_page, relative_url
+from agentflow.qa_collections import (COLLECTION_JS, COLLECTION_OPS, CURRENCY, CollectionExpectation, CollectionItem,
+                                      assess_collection, compact, decode_collection, quoted_prices, required_collection_ops)
+from agentflow.qa_page import DENIED_WORDS, LAUNCH_ARGS, authorized_url, guarded_page, plan_path, relative_url
 from agentflow.qa_schema import Evidence, RangeRule, TestCase
 
-SELECTOR = re.compile(r'#[a-zA-Z_][a-zA-Z0-9_-]{0,80}|[a-z]+\[name=[a-zA-Z_][a-zA-Z0-9_-]{0,80}\]')
+SELECTOR = re.compile(r'#[a-zA-Z_][a-zA-Z0-9_-]{0,80}|[a-z]+\[name=[a-zA-Z_][a-zA-Z0-9_-]{0,80}\]|a\[href="/[a-zA-Z0-9_/-]{0,80}"\]')
 SIDE_EFFECT_LABEL = re.compile(r'删除|付款|支付|转账|下单|注册|购买|提交订单|确认交易')
 CASE_STATES = ('passed', 'failed', 'error', 'skipped')
+MARKUP = re.compile(r'<\s*/?\s*[A-Za-z][^>]*>')
 INPUT_OPS = {'fill', 'clear', 'select'}
 TEXT_ROLES = {'text', 'password', 'number', 'email', 'search', 'tel', 'url', 'textarea', 'textbox', 'spinbutton',
               'date', 'time', 'datetime-local', 'month', 'week'}
@@ -38,10 +41,12 @@ class BrowserAction(PlanModel):
 
 
 class BrowserCheck(PlanModel):
-    op: Literal['text', 'url', 'visible', 'hidden', 'value', 'invalid']
+    op: Literal['text', 'contains', 'excludes', 'url', 'visible', 'hidden', 'value', 'invalid',
+                'item_fields', 'item_set', 'matching_items', 'empty_result']
     selector: str = Field(default='', max_length=100)
     expected: str = Field(default='', max_length=420)
     timeout_ms: int = Field(2000, ge=250, le=5000)
+    collection: CollectionExpectation | None = None
 
 
 class CaseDraft(PlanModel):
@@ -81,6 +86,7 @@ class CasePlan(CaseDraft):
     source: TestCase
     issues: list[str] = Field(default_factory=list)
     bindings: dict[str, InputBinding] = Field(default_factory=dict)
+    observation_only: bool = False
 
 
 class DefectJudgment(PlanModel):
@@ -125,7 +131,7 @@ def input_bindings(draft: CaseDraft, case: TestCase, evidence: Evidence, bounds:
         value = re.sub(r'\s*[（(]\s*\d+\s*(?:个\s*)?字符\s*[）)]$', '', value)
         if value[:1] in {'"', "'", '`', '“'} and value[-1:] == {'"': '"', "'": "'", '`': '`', '“': '”'}[value[0]]:
             value = value[1:-1]
-        elif value in {'空', '空值', '留空'}:
+        elif value in {'空', '空值', '留空', '（空）', '(空)'}:
             value = ''
         candidates = [item for item in elements if key in {
             field_key(item.label), field_key(item.locator.removeprefix('#').split('=')[-1].rstrip(']')),
@@ -166,20 +172,211 @@ def input_bindings(draft: CaseDraft, case: TestCase, evidence: Evidence, bounds:
     return bindings, issues
 
 
-def validate_case(draft: CaseDraft, case: TestCase, evidence: Evidence, target, settings) -> CasePlan:
+def has_structured_checks(case):
+    return any(item.value is not None or item.kind in COLLECTION_OPS for item in case.assertions)
+
+
+def collection_check(item, selector, evidence, case, bindings, quotes):
+    collection = next((row for row in evidence.observation.collections if row.element_id == item.element_id), None)
+    if not collection or item.kind not in required_collection_ops(quotes):
+        raise TaskError('集合断言缺少已观察的逐项结构或对应需求原文。')
+    catalog = [row.name for row in collection.items]
+    keys = [compact(name).casefold() for name in catalog]
+    if len(set(keys)) != len(keys) or not all(keys):
+        raise TaskError('页面条目名称无法唯一对应，集合断言需人工核对。')
+    names = catalog
+    kind = item.kind
+    if kind != 'item_fields':
+        if len(bindings) != 1 or sum(step.action == 'submit' for step in case.steps) != 1:
+            raise TaskError('集合查询须唯一绑定实际输入和一次已确认的提交。')
+        query = compact(next(iter(bindings.values())).value).casefold()
+        hits = [name for name, key in zip(catalog, keys) if query in key]
+        if kind == 'item_set' and query:
+            raise TaskError('全量条目断言需要明确的空查询输入。')
+        if kind == 'matching_items' and (not query or len(hits) != 1 or query not in keys):
+            raise TaskError('查询与已观察条目不能唯一精确对应，匹配规则需人工确认。')
+        if kind == 'empty_result' and (not query or hits):
+            raise TaskError('查询可能对应已观察条目，无法确认无匹配预期。')
+        names = hits if kind == 'matching_items' else [] if kind == 'empty_result' else catalog
+    if item.value and (kind not in {'item_set', 'matching_items'} or
+                       Counter(compact(name) for name in item.value.split('|')) != Counter(names)):
+        raise TaskError('集合断言的具体值与可逐项核对的预期不一致。')
+    try:
+        prices = quoted_prices(quotes, names)
+    except ValueError as error:
+        raise TaskError(str(error)) from error
+    pairs = [CollectionItem(name=name, price=prices.get(name, '')) for name in names
+             if kind != 'item_fields' or name in prices]
+    expected = {
+        'item_fields': '每行显示名称及有效价格；有需求报价时按名称核对价格',
+        'item_set': '全部已观察的条目各出现一次，逐行核对名称',
+        'matching_items': '仅显示明确匹配的条目，逐行核对名称',
+        'empty_result': '没有条目，且显示无匹配提示；文案无需逐字一致',
+    }[kind]
+    require_prices = kind != 'empty_result' and 'item_fields' in required_collection_ops(quotes)
+    return BrowserCheck(op=kind, selector=selector, expected=expected,
+                        collection=CollectionExpectation(items=pairs, require_prices=require_prices))
+
+
+def confirmed_checks(case, evidence, target, settings):
+    elements = {row.id: row.locator for row in evidence.observation.elements}
+    quotes = [item.quote for item in evidence.requirements if item.id in case.requirement_ids]
+    bindings, _ = input_bindings(CaseDraft(id=case.id, steps=[], assertions=[]), case, evidence, None)
+    checks = []
+    for item in case.assertions:
+        if item.kind in COLLECTION_OPS:
+            selector = elements.get(item.element_id, '')
+            if not SELECTOR.fullmatch(selector):
+                raise TaskError('集合断言没有已观察的唯一结果区域。')
+            checks.append(collection_check(item, selector, evidence, case, bindings, quotes))
+            continue
+        if item.value is None or item.kind == 'state':
+            raise TaskError('确认用例中仍有未结构化的预期，需人工核对。')
+        op = 'invalid' if item.kind == 'validation' else item.kind
+        value = item.value
+        if op == 'url':
+            selector, value = '', plan_path(target, value, settings)
+        else:
+            selector = elements.get(item.element_id, '')
+            if not SELECTOR.fullmatch(selector):
+                raise TaskError('断言未绑定到已观察的唯一页面元素。')
+        if op in {'text', 'contains', 'excludes'} and not value or op in {'visible', 'hidden', 'invalid'} and value:
+            raise TaskError('断言类型与确认的预期值不一致。')
+        checks.append(BrowserCheck(op=op, selector=selector, expected=value))
+    return checks
+
+
+def normalize_plan_paths(draft, target, settings):
+    def normalize_value(item, key):
+        try:
+            value = plan_path(target, getattr(item, key), settings)
+        except TaskError:
+            return item
+        return item.model_copy(update={key: value})
+
+    return draft.model_copy(update={
+        'steps': [normalize_value(item, 'value') if item.op == 'navigate' else item for item in draft.steps],
+        'assertions': [normalize_value(item, 'expected') if item.op == 'url' else item for item in draft.assertions],
+    })
+
+
+def check_key(check):
+    return check.op, check.expected, check.collection.model_dump_json() if check.collection else None
+
+
+def repair_preserves_assertions(original, repair):
+    return len(original.assertions) == len(repair.assertions) and all(
+        check_key(new) == check_key(old) and new.timeout_ms <= old.timeout_ms
+        for old, new in zip(original.assertions, repair.assertions)
+    )
+
+
+def repair_preserves_scope(original, repair):
+    def guarded_actions(item):
+        return [(step.op, step.selector, step.value) for step in item.steps if step.op in {'navigate', 'click', 'submit'}]
+
+    return guarded_actions(original) == guarded_actions(repair) and sum(step.op == 'submit' for step in repair.steps) <= sum(
+        step.action == 'submit' for step in original.source.steps
+    )
+
+
+def repair_preserves_legacy_targets(original, repair, evidence):
+    """A legacy locator correction needs the original design's element reference."""
+    locators = {element.id: element.locator for element in evidence.observation.elements}
+    observed = set(locators.values())
+    if len(original.assertions) != len(repair.assertions):
+        return False
+    for before, after in zip(original.assertions, repair.assertions, strict=True):
+        if before.selector == after.selector:
+            continue
+        anchors = {locators.get(spec.element_id) for spec in original.source.assertions
+                   if spec.kind == before.op and before.expected and before.expected in spec.detail}
+        if (before.selector and before.selector in observed) or anchors != {after.selector}:
+            return False
+    return True
+
+
+def confirmed_repair(original, repair, evidence):
+    return (not repair.issues and repair_preserves_assertions(original, repair) and repair_preserves_scope(original, repair)
+            and (has_structured_checks(original.source) or repair_preserves_legacy_targets(original, repair, evidence)))
+
+
+def compile_reviewed_case(case, evidence, target, settings, observe):
+    """Compile exact structured values from the reviewed AI-authored design."""
+    elements = {row.id: row.locator for row in evidence.observation.elements}
+    empty = CaseDraft(id=case.id, steps=[], assertions=[])
+    bindings, _ = input_bindings(empty, case, evidence, None)
+    structured = has_structured_checks(case)
+    if not structured and not observe:
+        return None
+    assertions = confirmed_checks(case, evidence, target, settings) if structured else []
+    steps = []
+    for step in case.steps:
+        if step.action == 'navigate':
+            path = plan_path(target, step.value or target, settings)
+            steps.append(BrowserAction(op='navigate', value=path))
+        elif step.action in {'enter', 'select', 'submit', 'click'}:
+            selector = elements.get(step.element_id, '')
+            if not SELECTOR.fullmatch(selector):
+                raise TaskError('操作未绑定到已观察的唯一页面元素。')
+            if step.action in {'submit', 'click'}:
+                steps.append(BrowserAction(op=step.action, selector=selector))
+            else:
+                if selector not in bindings:
+                    raise TaskError('确认步骤中的输入没有字段和值。')
+                binding = bindings[selector]
+                op = 'select' if step.action == 'select' else 'fill' if binding.value else 'clear'
+                steps.append(BrowserAction(op=op, selector=selector, value=binding.value))
+        elif observe and not assertions and step.action in {'inspect', 'assert'} and elements.get(step.element_id):
+            steps.append(BrowserAction(op='wait', selector=elements[step.element_id]))
+    if case.boundary and not observe:
+        rule = next((req.boundary for req in evidence.requirements if req.id == case.boundary.requirement_id), None)
+        if rule:
+            key = field_key(rule.field)
+            alias = re.sub(r'(?:字符长度|字符数|长度|数量|个数|length|count)$', '', key)
+            eligible = [step for step in steps if step.op == 'fill' and field_key(bindings[step.selector].field) in {key, alias}]
+            if len(eligible) == 1:
+                eligible[0].boundary_input = True
+    return CaseDraft(id=case.id, steps=steps, assertions=assertions)
+
+
+def validate_case(draft: CaseDraft, case: TestCase, evidence: Evidence, target, settings, approach='requirements') -> CasePlan:
     issues = []
+    observe = approach == 'exploration'
+    elements = {row.id: row.locator for row in evidence.observation.elements}
     requirements = {item.id: item for item in evidence.requirements}
     references = [requirements[key] for key in case.requirement_ids if key in requirements]
-    if not references or case.expected_basis != 'requirement' or len(references) != len(case.requirement_ids):
+    sources = {item.id: ' '.join(item.content.split()) for item in evidence.sources}
+    if not observe and (not references or case.expected_basis != 'requirement' or len(references) != len(case.requirement_ids)
+                        or sources and any(' '.join(item.quote.split()) not in sources.get(item.source_id, '') for item in references)):
         issues.append('缺少完整的需求原文依据。')
-    if not draft.assertions:
+    if not draft.assertions and not observe:
         issues.append('缺少有效断言。')
+    required_ops = required_collection_ops(item.quote for item in references) if not observe else set()
+    actual_ops = {item.op for item in draft.assertions}
+    if required_ops & {'item_set', 'matching_items', 'empty_result'}:
+        # Other collection requirements are covered by the per-row checks or vacuous for an empty result.
+        required_ops.discard('item_fields')
+    if required_ops - actual_ops:
+        issues.append('集合需求需要逐条目或空结果语义断言，整段文字断言不足以确认。')
+    if observe and not draft.steps and not draft.assertions:
+        issues.append('缺少可执行的观察步骤或核对项。')
     mutations = [action for action in draft.steps if action.op == 'submit']
+    if observe and (mutations or any(step.action == 'submit' for step in case.steps)):
+        issues.append('探索模式只记录观察，不提交表单。')
     if len(mutations) > 1:
         issues.append('一个用例最多允许一次表单提交。')
     source_actions = {item.action for item in case.steps}
+    if mutations and 'submit' not in source_actions:
+        issues.append('确认用例未包含表单提交。')
+    for step in case.steps:
+        if step.action == 'submit' and step.element_id and (
+            not elements.get(step.element_id) or not any(item.selector == elements[step.element_id] for item in mutations)
+        ):
+            issues.append('提交操作未指向确认用例引用的表单按钮。')
     planned_actions = {item.op for item in draft.steps}
-    for source_action, alternatives in {'enter': {'fill', 'clear'}, 'select': {'select'}, 'submit': {'submit'}}.items():
+    operations = {'enter': {'fill', 'clear'}, 'select': {'select'}, 'submit': {'submit'}, 'click': {'click'}}
+    for source_action, alternatives in operations.items():
         if source_action in source_actions and not planned_actions & alternatives:
             issues.append(f'计划未保留已确认的 {source_action} 操作。')
     for item in [*draft.steps, *draft.assertions]:
@@ -192,29 +389,72 @@ def validate_case(draft: CaseDraft, case: TestCase, evidence: Evidence, target, 
         elif not SELECTOR.fullmatch(item.selector):
             issues.append(f'{item.op} 需要明确的单一元素定位器。')
     for action in draft.steps:
+        if MARKUP.search(unquote(action.value)):
+            issues.append('执行范围仅限普通功能数据。')
         if action.op in {'fill', 'select'} and (
             not action.value or not re.search(r'(?<![A-Za-z0-9_])' + re.escape(action.value) + r'(?![A-Za-z0-9_])', case.data)
         ):
             issues.append('操作值未在已确认的测试数据中找到。')
-        if action.op == 'clear' and not re.search(r'空|清空|blank|empty', case.data, re.I):
-            issues.append('清空操作缺少测试数据依据。')
+        if observe and action.op != 'navigate' and action.selector not in elements.values():
+            issues.append('观察操作必须绑定到实际页面证据。')
     evidence_text = ' '.join([case.expected, *(item.detail for item in case.assertions), *(item.quote for item in references)])
     checks = {(item.op, item.expected) for item in draft.assertions}
     changes_page = any(item.op == 'url' and urlsplit(item.expected).path != urlsplit(target).path for item in draft.assertions)
     initial_selectors = {item.locator for item in evidence.observation.elements}
     if changes_page and any(item.op == 'visible' and item.selector in initial_selectors for item in draft.assertions):
         issues.append('跨页可见性断言沿用了入口页定位器，需核对目标页证据。')
-    for item in draft.assertions:
-        if item.op in {'text', 'url', 'value'} and (not item.expected or item.expected not in evidence_text):
-            issues.append(f'{item.op} 的预期没有已确认的文字依据。')
-    for message in re.findall(r'[“"]([^”"]+)[”"]', case.expected):
-        if ('url' if message.startswith('/') else 'text', message) not in checks:
-            issues.append('确认的提示文字缺少精确断言。')
-    for path in re.findall(r'(?<![\w:/])(/[a-z][\w/-]*)', case.expected, re.I):
-        if ('url', path) not in checks:
-            issues.append('确认的目标路径缺少精确 URL 断言。')
+    if has_structured_checks(case):
+        try:
+            expected_checks = confirmed_checks(case, evidence, target, settings)
+            if actual_ops & COLLECTION_OPS:
+                amounts = {compact(amount) for amount in re.findall(CURRENCY, case.expected, re.I)}
+                grounded_amounts = {entry.price for check in expected_checks if check.collection
+                                    for entry in check.collection.items if entry.price}
+                if amounts - grounded_amounts:
+                    issues.append('明确价格预期缺少独立需求原文，需人工核对。')
+            if Counter((item.selector, check_key(item)) for item in expected_checks) != Counter(
+                    (item.selector, check_key(item)) for item in draft.assertions):
+                issues.append('计划未保留已确认的断言类型、控件及预期值。')
+        except TaskError as error:
+            issues.append(str(error))
+        mapped = [(operations[step.action], elements.get(step.element_id, '')) for step in case.steps if step.action in operations]
+        performed = [(item.op, item.selector) for item in draft.steps if item.op not in {'wait', 'navigate'}]
+        if len(mapped) != len(performed) or any(op not in allowed or not control or selector != control
+                                               for (allowed, control), (op, selector) in zip(mapped, performed)):
+            issues.append('计划未按原顺序保留已确认的页面操作与控件。')
+        approved_paths = []
+        for step in case.steps:
+            if step.action == 'navigate' and step.value:
+                try:
+                    path = plan_path(target, step.value, settings)
+                    if relative_url(target, path, settings) != target:
+                        approved_paths.append(path)
+                except TaskError as error:
+                    issues.append(str(error))
+        actual_paths = []
+        for action in draft.steps:
+            if action.op == 'navigate':
+                try:
+                    if relative_url(target, action.value, settings) != target:
+                        actual_paths.append(action.value)
+                except TaskError:
+                    pass
+        if approved_paths != actual_paths:
+            issues.append('计划未按原顺序保留已确认的站内跳转。')
+    else:
+        for item in draft.assertions:
+            if item.op in COLLECTION_OPS | {'contains', 'excludes'} or item.op in {'text', 'url', 'value'} and (
+                not item.expected or item.expected not in evidence_text
+            ):
+                issues.append(f'{item.op} 的预期没有已确认的文字依据。')
+        for message in re.findall(r'[“"]([^”"]+)[”"]', case.expected):
+            if ('url' if message.startswith('/') else 'text', message) not in checks:
+                issues.append('确认的提示文字缺少精确断言。')
+        for path in re.findall(r'(?<![\w:/])(/[a-z][\w/-]*)', case.expected, re.I):
+            if ('url', path) not in checks:
+                issues.append('确认的目标路径缺少精确 URL 断言。')
     bounds = None
-    if case.boundary:
+    if case.boundary and not observe:
         rule = requirements.get(case.boundary.requirement_id)
         bounds = rule.boundary if rule else None
         touches = [item for item in draft.steps if item.op == 'fill' and item.boundary_input]
@@ -227,14 +467,19 @@ def validate_case(draft: CaseDraft, case: TestCase, evidence: Evidence, target, 
                 (bounds.minimum <= case.boundary.value <= bounds.maximum) != case.boundary.expected_allowed
             ):
                 issues.append('实际操作值或预期方向与结构化边界不一致。')
-    elif case.type == 'boundary':
+    elif case.type == 'boundary' and not observe:
         issues.append('边界用例缺少结构化边界值。')
     bindings, binding_issues = input_bindings(draft, case, evidence, bounds)
-    return CasePlan(**draft.model_dump(), source=case, bindings=bindings, issues=list(dict.fromkeys([*issues, *binding_issues])))
+    return CasePlan(**draft.model_dump(), source=case, bindings=bindings,
+                    issues=list(dict.fromkeys([*issues, *binding_issues])), observation_only=observe)
 
 
 def summarize(rows):
-    return {status: sum(row['status'] == status for row in rows) for status in CASE_STATES}
+    counts = {status: sum(row['status'] == status for row in rows) for status in CASE_STATES}
+    observed = sum(row['status'] == 'observed' for row in rows)
+    if observed:
+        counts['observed'] = observed
+    return counts
 
 
 class Blocked(TaskError):
@@ -280,7 +525,7 @@ async def checked_target(page, boundary, path):
     boundary.same_origin(page.url)
 
 
-async def perform(page, boundary, action: BrowserAction, bindings):
+async def perform(page, boundary, action: BrowserAction, bindings, observation_only=False):
     check_network(boundary)
     timeout = action.timeout_ms
     if action.op == 'navigate':
@@ -312,6 +557,8 @@ async def perform(page, boundary, action: BrowserAction, bindings):
     })""", timeout=timeout)
     if SIDE_EFFECT_LABEL.search(element['label']) or DENIED_WORDS.search(element['label']):
         raise Blocked('已阻止具有高风险业务副作用的操作。')
+    if observation_only and (action.op != 'click' or not element['href']):
+        raise Blocked('探索模式仅点击已观察的站内链接。')
     submits = element['form'] and element['type'] in {'submit', 'image'}
     if action.op == 'submit':
         if not submits or element['override']:
@@ -344,7 +591,26 @@ async def check_result(page, boundary, check: BrowserCheck):
 
     check_network(boundary)
     subject = page.locator(check.selector) if check.selector else None
-    if check.op in {'text', 'value', 'invalid'}:
+    if check.op in COLLECTION_OPS:
+        if check.collection is None:
+            raise TaskError('集合断言缺少结构化预期。')
+        await subject.wait_for(state='attached', timeout=check.timeout_ms)
+        deadline = monotonic() + check.timeout_ms / 1000
+        while True:
+            check_network(boundary)
+            raw = await subject.evaluate(COLLECTION_JS, timeout=600)
+            complete, items, notices = decode_collection(raw)
+            passed, reason = assess_collection(check.op, check.collection, complete, items, notices)
+            check_network(boundary)
+            if passed or monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.1)
+        actual = '；'.join(f'{item.name or "缺少名称"} · {item.price or "缺少有效价格"}' for item in items)
+        actual = '；'.join(part for part in (actual, *notices, reason) if part)
+        return {'op': check.op, 'selector': check.selector, 'expected': check.expected, 'actual': actual[:420],
+                'passed': passed, 'collection': check.collection.model_dump(),
+                'collection_actual': {'complete': complete, 'items': [item.model_dump() for item in items], 'notices': notices}}
+    if check.op in {'text', 'contains', 'excludes', 'value', 'invalid'}:
         await subject.wait_for(state='attached', timeout=check.timeout_ms)
     expected = check.expected
     try:
@@ -352,6 +618,10 @@ async def check_result(page, boundary, check: BrowserCheck):
             await expect(page).to_have_url(relative_url(boundary.target, expected, boundary.settings), timeout=check.timeout_ms)
         elif check.op == 'text':
             await expect(subject).to_have_text(expected, timeout=check.timeout_ms)
+        elif check.op == 'contains':
+            await expect(subject).to_contain_text(expected, timeout=check.timeout_ms)
+        elif check.op == 'excludes':
+            await expect(subject).not_to_contain_text(expected, timeout=check.timeout_ms)
         elif check.op == 'value':
             await expect(subject).to_have_value(expected, timeout=check.timeout_ms)
         elif check.op == 'visible':
@@ -367,7 +637,7 @@ async def check_result(page, boundary, check: BrowserCheck):
     if check.op == 'url':
         parts = urlsplit(page.url)
         actual = parts.path + ('?' + parts.query if parts.query else '') + ('#' + parts.fragment if parts.fragment else '')
-    elif check.op == 'text':
+    elif check.op in {'text', 'contains', 'excludes'}:
         actual = await subject.inner_text(timeout=600)
     elif check.op == 'value':
         actual = await subject.input_value(timeout=600)
@@ -376,14 +646,20 @@ async def check_result(page, boundary, check: BrowserCheck):
     else:
         expected, actual = check.op, 'visible' if await subject.is_visible() else 'hidden'
     check_network(boundary)
-    return {'op': check.op, 'selector': check.selector, 'expected': expected, 'actual': actual[:420], 'passed': passed}
+    result = {'op': check.op, 'selector': check.selector, 'expected': expected, 'actual': actual[:420], 'passed': passed}
+    if len(actual) > 420:
+        result['actual_truncated'] = True
+    return result
 
 
 async def run_case(browser, settings, target, case, allow_submit, log, capture):
     started = monotonic()
     row = {'id': case.id, 'title': case.source.title, 'status': 'skipped', 'reason': '', 'steps': [], 'checks': [],
            'url': '', 'screenshots': [], 'requirement_ids': case.source.requirement_ids}
-    if case.issues or not case.assertions or (not allow_submit and any(step.op == 'submit' for step in case.steps)):
+    observe = case.observation_only
+    if case.issues or (not case.assertions and not observe) or (
+        (not allow_submit or observe) and any(step.op == 'submit' for step in case.steps)
+    ):
         row['reason'] = '；'.join(case.issues) or ('缺少有效断言。' if not case.assertions else '本次未授权表单提交。')
         row['elapsed_ms'] = 0
         return row
@@ -394,7 +670,7 @@ async def run_case(browser, settings, target, case, allow_submit, log, capture):
         return row
     from playwright.async_api import Error, TimeoutError as BrowserTimeout
 
-    async with guarded_page(browser, settings, target, allow_submit) as (page, boundary):
+    async with guarded_page(browser, settings, target, allow_submit and not observe) as (page, boundary):
         async def step(index, action):
             boundary.phase = action.op
             entry = {'index': index, 'op': action.op, 'selector': action.selector, 'status': 'running'}
@@ -404,7 +680,7 @@ async def run_case(browser, settings, target, case, allow_submit, log, capture):
                 if action.op in {'submit', 'click'}:
                     check_network(boundary)
                     await verify_inputs(page, case.bindings)
-                entry['actual'] = await perform(page, boundary, action, case.bindings)
+                entry['actual'] = await perform(page, boundary, action, case.bindings, observe)
                 check_network(boundary)
             except Exception as error:
                 entry['status'] = 'blocked' if boundary.denial or isinstance(error, Blocked) else 'error'
@@ -444,7 +720,12 @@ async def run_case(browser, settings, target, case, allow_submit, log, capture):
                 check_network(boundary)
                 await page.wait_for_load_state('networkidle', timeout=1600)
                 check_network(boundary)
-                row['status'] = ('passed' if all(item['passed'] for item in row['checks']) else 'failed') if row['checks'] else 'skipped'
+                if observe:
+                    row.update(status='observed', reason='仅记录页面观察，不判定功能通过。',
+                               observation=(await page.locator('body').inner_text(timeout=1000))[:420])
+                    check_network(boundary)
+                else:
+                    row['status'] = 'passed' if all(item['passed'] for item in row['checks']) else 'failed'
         except Blocked as error:
             row.update(status='skipped', reason=str(error))
         except (BrowserTimeout, TimeoutError):
@@ -476,7 +757,7 @@ def pytest_script(target, cases):
         'def test_reviewed_browser_case(case):\n'
         '    assert os.environ.get("SPEC2QA_AUTHORIZED") == "1", "Confirm scope with SPEC2QA_AUTHORIZED=1"\n'
         '    result = asyncio.run(execute_exported(TARGET, case, os.environ.get("SPEC2QA_FORMS") == "1"))\n'
-        '    if result["status"] == "skipped":\n'
+        '    if result["status"] in {"skipped", "observed"}:\n'
         '        pytest.skip(result["reason"])\n'
         '    assert result["status"] == "passed", result\n'
     )

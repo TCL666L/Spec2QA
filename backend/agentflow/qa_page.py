@@ -18,6 +18,7 @@ LOCAL_PAGES = {
     8767: {'/login', '/products', '/cart'},
 }
 LOCAL_FORMS = {(8765, '/login'), (8767, '/login')}
+LOCAL_READ_FORMS = {(8765, '/products'), (8767, '/products')}
 DENIED_WORDS = re.compile(r'(^|[\W_])(?:delete|remove|destroy|transfer|payment|pay|checkout|purchase|register|logout)(?=$|[\W_])', re.I)
 PRIVATE_QUERY = re.compile(r'(?:password|secret|token|credential|api.?key|session)', re.I)
 LAUNCH_ARGS = ['--proxy-server=http://127.0.0.1:9', '--proxy-bypass-list=<-loopback>',
@@ -68,6 +69,17 @@ def relative_url(target: str, path: str, settings) -> str:
     return result
 
 
+def plan_path(target, value, settings):
+    if value.startswith(('https://', 'http://')):
+        url = authorized_url(value, settings)
+        if origin(url) != origin(target):
+            raise TaskError('页面导航超出授权来源。')
+        parts = urlsplit(url)
+        value = urlunsplit(('', '', parts.path, parts.query, parts.fragment))
+    relative_url(target, value, settings)
+    return value
+
+
 def allowed_form(url: str, settings) -> bool:
     parts = urlsplit(url)
     approved = {value.strip().rstrip('/') for value in settings.qa_form_endpoints.split(',') if value.strip()}
@@ -116,9 +128,12 @@ class PageBoundary:
 
     def arm(self, method, url):
         url = self.same_origin(url)
-        if not self.allow_submit or method != 'post' or not allowed_form(url, self.settings):
+        parts = urlsplit(url)
+        local_read = (method == 'get' and parts.hostname == '127.0.0.1' and not parts.query and not parts.fragment
+                      and (parts.port, parts.path) in LOCAL_READ_FORMS)
+        if not self.allow_submit or not (local_read or method == 'post' and allowed_form(url, self.settings)):
             raise TaskError('表单提交未获授权。')
-        self.armed = url
+        self.armed = (method.upper(), url)
 
     async def handle(self, route):
         request = route.request
@@ -126,10 +141,16 @@ class PageBoundary:
             url = self.same_origin(request.url)
             method = request.method
             body = request.post_data_buffer
-            if method == 'POST' and self.armed == url and request.is_navigation_request():
+            if method == 'POST' and self.armed in {url, ('POST', url)} and request.is_navigation_request():
                 self.armed = None
                 if not (body and len(body) <= 4096 and request.headers.get('content-type', '').startswith('application/x-www-form-urlencoded')):
                     raise TaskError('提交只支持受限的 HTML 表单。')
+            elif method == 'GET' and self.armed and self.armed[0] == 'GET' and request.is_navigation_request():
+                parts = urlsplit(url)
+                endpoint = urlunsplit((parts.scheme, parts.netloc, parts.path, '', ''))
+                if endpoint != self.armed[1] or [key for key, _ in parse_qsl(parts.query, keep_blank_values=True)] != ['q']:
+                    raise TaskError('搜索表单请求不符合已授权的只读入口。')
+                self.armed = None
             elif method != 'GET':
                 raise TaskError('已拦截未授权的写入请求。')
             self.requests += 1

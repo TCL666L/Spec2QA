@@ -16,7 +16,11 @@ from agentflow.agents.office_files import append_row, clean_text, format_sheet
 from agentflow.agents.smart import structured
 from agentflow.core.llm import TaskError
 from agentflow.integrations.messages import IncomingMessage
-from agentflow.qa_execution import CaseDraft, CasePlan, DefectJudgment, PlanDraft, PlanRequest, RunRequest, input_bindings, run_case, summarize, validate_case
+from agentflow.qa_execution import (
+    CaseDraft, CasePlan, DefectJudgment, PlanDraft, PlanRequest, RunRequest, compile_reviewed_case,
+    confirmed_repair, input_bindings, normalize_plan_paths,
+    run_case, summarize, validate_case,
+)
 from agentflow.qa_page import LAUNCH_ARGS, authorized_url
 from agentflow.qa_schema import Evidence, Revision
 from agentflow.schemas import TaskInput
@@ -51,9 +55,13 @@ def execution_reports(target, rows, diagnostics, screenshots):
     doc.add_heading('软件功能测试报告', 0)
     doc.add_paragraph(clean_text(target))
     doc.add_paragraph(f"通过 {totals['passed']}，断言失败 {totals['failed']}，执行错误 {totals['error']}，阻塞或跳过 {totals['skipped']}。")
+    if totals.get('observed'):
+        doc.add_paragraph(f"完成探索观察 {totals['observed']} 项。")
     for row in rows:
         doc.add_heading(clean_text(f"{row['id']} {row['title']}"), 2)
         doc.add_paragraph(clean_text(f"{row['status']} · {row['elapsed_ms']} ms · {row['reason']} · {row['url']}"))
+        if row.get('observation'):
+            doc.add_paragraph(clean_text(row['observation']))
         for check in row['checks']:
             doc.add_paragraph(clean_text(f"{check['op']} · 预期 {check['expected']} · 实际 {check['actual']}"))
     doc.add_heading('缺陷与诊断', 1)
@@ -71,21 +79,21 @@ def execution_reports(target, rows, diagnostics, screenshots):
     book = Workbook()
     sheet = book.active
     sheet.title = '执行结果'
-    append_row(sheet, ['用例', '名称', '状态', '耗时 ms', '证据 URL', '原因', '截图编号'])
+    append_row(sheet, ['用例', '名称', '状态', '耗时 ms', '证据 URL', '原因', '截图编号', '探索观察'])
     checks = book.create_sheet('实际断言')
     append_row(checks, ['用例', '断言', '预期', '实际', '通过'])
     defects = book.create_sheet('缺陷与诊断')
     append_row(defects, ['编号', '用例', '类别', '严重程度', '需求原文', '预期', '实际', '截图编号', '复现步骤', '诊断'])
     for row in rows:
         append_row(sheet, [row['id'], row['title'], row['status'], row['elapsed_ms'], row['url'], row['reason'],
-                           ', '.join(map(str, row['screenshots']))])
+                           ', '.join(map(str, row['screenshots'])), row.get('observation', '')])
         for check in row['checks']:
             append_row(checks, [row['id'], check['op'], check['expected'], check['actual'], check['passed']])
     for item in diagnostics:
         append_row(defects, [item['id'], '、'.join(item['case_ids']), item['category'], item['severity'],
                              '\n'.join(req['quote'] for req in item['requirements']), item['check']['expected'],
                              item['check']['actual'], item['screenshot'], ' → '.join(item['steps']), item['reason']])
-    format_sheet(sheet, [18, 35, 16, 13, 56, 48, 14])
+    format_sheet(sheet, [18, 35, 16, 13, 56, 48, 14, 56])
     format_sheet(checks, [18, 15, 42, 42, 12])
     format_sheet(defects, [18, 26, 18, 16, 65, 36, 36, 15, 50, 55])
     excel = BytesIO()
@@ -133,6 +141,7 @@ class ExecutionService:
         if len(set(request.case_ids)) != len(request.case_ids) or not set(request.case_ids) <= source.keys():
             raise TaskError('要转换的用例不存在或重复。')
         target = authorized_url(detail['request']['target'], self.settings)
+        approach = detail['request']['approach']
         draft = request.draft
         trace, attempts = [], []
 
@@ -140,10 +149,24 @@ class ExecutionService:
             by_id = {item.id: item for item in candidate.cases}
             if not set(by_id) <= set(keys) or len(by_id) != len(candidate.cases):
                 raise TaskError('执行计划的用例编号超出所选范围或重复。')
-            return [validate_case(by_id.get(key, CaseDraft(id=key, steps=[], assertions=[])),
-                                  source[key], evidence, target, self.settings) for key in keys]
+            return [validate_case(normalize_plan_paths(by_id.get(key, CaseDraft(id=key, steps=[], assertions=[])),
+                                                       target, self.settings),
+                                  source[key], evidence, target, self.settings, approach) for key in keys]
 
         if draft is None:
+            compiled, fallback = [], []
+            rejected = {}
+            for key in request.case_ids:
+                try:
+                    case = compile_reviewed_case(source[key], evidence, target, self.settings, approach == 'exploration')
+                except TaskError as error:
+                    rejected[key] = str(error)
+                    continue
+                if case is None and source[key].expected_basis == 'requirement':
+                    fallback.append(key)
+                elif case is not None:
+                    compiled.append(case)
+
             async def generate(keys, problems=None):
                 async def node(_):
                     bindings = {key: {selector: item.model_dump() for selector, item in
@@ -154,9 +177,11 @@ class ExecutionService:
                         'For each case emit all confirmed_inputs exactly once, using the mapped DOM selector and value. '
                         'Use clear for an empty value, select for option labels, fill otherwise. Mark the exact boundary input. '
                         'If source steps include submit, use the observed HTML submit button with op submit, not click or wait. '
+                        'Preserve every original assertion including its collection payload, and every approved navigation, click or submit. '
                         'Preserve every exact quoted message and relative URL as an assertion. Use the observed status locator for messages. '
                         'Never reuse an entry-page locator for a destination page. A destination named in a requirement uses '
-                        'a supported exact text/URL check or remains unresolved. Never remove or weaken an assertion to pass.'
+                        'a supported exact text/URL check or remains unresolved. Never remove or weaken an assertion to pass. '
+                        'Use only observed locators and ordinary functional test data. Do not generate security attack payloads.'
                     ), {'cases': [source[key].model_dump(mode='json') for key in keys], 'confirmed_inputs': bindings,
                         'evidence': evidence.model_dump(mode='json'), 'validation_issues': problems}, self.runner.redact)
                     return {'draft': result}
@@ -167,24 +192,45 @@ class ExecutionService:
                     else:
                         trace.append(data[1])
                 return output
-            async with self.runner.slots, asyncio.timeout(min(self.settings.smart_timeout_seconds, 130)):
-                draft = await generate(request.case_ids)
-                first = checked(draft, request.case_ids)
-                attempts.append({item.id: item.issues for item in first})
-                missing = {item.id: item.issues for item in first if item.issues}
-                if missing:
-                    try:
-                        retry = checked(await generate(list(missing), missing), list(missing))
-                        attempts.append({item.id: item.issues for item in retry})
-                        promoted = {item.id: item for item in retry if not item.issues}
-                        draft = PlanDraft(cases=[CaseDraft(id=item.id, steps=item.steps, assertions=item.assertions)
-                                                 for original in first
-                                                 for item in [promoted.get(original.id, original)]])
-                    except Exception as error:
-                        attempts.append({'retry_error': type(error).__name__})
+            model_cases = []
+            if fallback:
+                try:
+                    async with self.runner.slots, asyncio.timeout(min(self.settings.smart_timeout_seconds, 130)):
+                        model_cases = (await generate(fallback)).cases
+                except (TaskError, TimeoutError):
+                    rejected.update({key: '模型未完成旧格式用例的计划转换。' for key in fallback})
+            draft = PlanDraft(cases=[*compiled, *model_cases])
+            first = checked(draft, request.case_ids)
+            attempts.append({'compiled': [case.id for case in compiled],
+                             'issues': {item.id: item.issues for item in first}, 'compile_errors': rejected})
+            repairable = [item for item in first if item.issues and item.id not in rejected and item.assertions
+                          and (approach == 'exploration' or item.source.expected_basis == 'requirement')]
+            if repairable:
+                try:
+                    async with self.runner.slots, asyncio.timeout(50):
+                        problems = {item.id: {'issues': item.issues, 'original_steps': [step.model_dump() for step in item.steps],
+                                              'original_assertions': [check.model_dump() for check in item.assertions]}
+                                    for item in repairable}
+                        retry = checked(await generate(list(problems), problems), list(problems))
+                    originals = {item.id: item for item in repairable}
+                    approved = {}
+                    for item in retry:
+                        if not item.issues and not confirmed_repair(originals[item.id], item, evidence):
+                            item.issues.append('自动修复未保留原断言或表单范围。')
+                        if not item.issues:
+                            approved[item.id] = item
+                    attempts.append({'repair_issues': {item.id: item.issues for item in retry}, 'repaired': list(approved)})
+                    draft = PlanDraft(cases=[CaseDraft(id=item.id, steps=item.steps, assertions=item.assertions)
+                                             for first_case in first for item in [approved.get(first_case.id, first_case)]])
+                except Exception as error:
+                    attempts.append({'retry_error': type(error).__name__})
         if self.safe(draft.model_dump(mode='json')) != draft.model_dump(mode='json'):
             raise TaskError('执行计划包含敏感配置值。')
         cases = checked(draft, request.case_ids)
+        if request.draft is None:
+            for item in cases:
+                if item.id in rejected:
+                    item.issues.insert(0, rejected[item.id])
         plan_id = str(uuid4())
         payload = {'target': target, 'cases': [case.model_dump(mode='json') for case in cases],
                    'origin': 'manual' if request.draft else 'model', 'trace': trace, 'attempts': attempts}
@@ -273,7 +319,7 @@ class ExecutionService:
                 continue
             stored = CasePlan.model_validate(item)
             draft = CaseDraft(id=stored.id, steps=stored.steps, assertions=stored.assertions)
-            checked = validate_case(draft, stored.source, evidence, target, self.settings)
+            checked = validate_case(draft, stored.source, evidence, target, self.settings, design['request']['approach'])
             checked.issues = list(dict.fromkeys([*stored.issues, *checked.issues]))
             cases.append(checked)
         return cases
@@ -334,8 +380,12 @@ class ExecutionService:
                 cases.extend(await self.checked_cases(plan, target, selected))
                 await graph.compile().ainvoke({'rows': []})
             totals = summarize(rows)
-            outcome = 'succeeded' if totals['passed'] == len(cases) else 'partial' if rows else 'failed'
-            await self.store.set_status(run_id, outcome, result=f"通过 {totals['passed']}，断言失败 {totals['failed']}，错误 {totals['error']}，跳过 {totals['skipped']}。")
+            observed = totals.get('observed', 0)
+            outcome = 'succeeded' if totals['passed'] + observed == len(cases) else 'partial' if rows else 'failed'
+            result = f"通过 {totals['passed']}，断言失败 {totals['failed']}，错误 {totals['error']}，跳过 {totals['skipped']}。"
+            if observed:
+                result += f'完成探索观察 {observed} 项。'
+            await self.store.set_status(run_id, outcome, result=result)
         except asyncio.CancelledError:
             await self.store.set_status(run_id, 'partial' if rows else 'failed', error='执行服务已停止。')
             raise

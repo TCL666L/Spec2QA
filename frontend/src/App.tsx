@@ -278,7 +278,7 @@ export function App() {
       </nav>
       <div className="sidebar-footer">
         <span className="footer-icon"><Activity size={16} /></span>
-        <span><strong>{healthy === undefined ? '检查服务' : healthy ? '本地服务在线' : '本地服务离线'}</strong><small>Spec2QA V2.5</small></span>
+        <span><strong>{healthy === undefined ? '检查服务' : healthy ? '本地服务在线' : '本地服务离线'}</strong><small>Spec2QA V2.6.1</small></span>
         <i className={healthy ? 'online-dot' : 'offline-dot'} />
       </div>
     </aside>

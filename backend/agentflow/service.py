@@ -89,7 +89,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await runner.close()
                 await knowledge.close()
 
-    app = FastAPI(title='Spec2QA', version='2.5.0', lifespan=lifespan)
+    app = FastAPI(title='Spec2QA', version='2.6.1', lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=['127.0.0.1', 'localhost', '[::1]'])
     router = APIRouter(prefix='/api')
 

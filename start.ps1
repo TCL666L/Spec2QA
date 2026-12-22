@@ -44,7 +44,7 @@ try {
         throw 'Frontend failed to start. See data/frontend.stderr.log.'
     }
 
-    Write-Host 'Spec2QA V2.5'
+    Write-Host 'Spec2QA V2.6.1'
     Write-Host 'Web:     http://127.0.0.1:5173'
     Write-Host 'Health:  http://127.0.0.1:8000/api/health'
     Write-Host 'API:     http://127.0.0.1:8000/docs'

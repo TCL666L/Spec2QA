@@ -14,21 +14,42 @@ import httpx
 
 from agentflow.agents.browser import get_browser_model, make_browser
 from agentflow.core.llm import TaskError, get_profile
+from agentflow.qa_collections import COLLECTION_JS, COLLECTIONS_JS, CollectionEvidence, decode_collection
 from agentflow.qa_schema import EvidenceElement, Observation
 from agentflow.qa_page import LAUNCH_ARGS, guarded_page
 
 DEMOS = {8765: {'/login', '/products', '/cart', '/injection', '/redirect', '/missing'}, 8766: {'/booking'}}
 MAX_HTML = 1_000_000
-VISIBLE_ELEMENTS = '''() => Array.from(document.querySelectorAll('input:not([type=hidden]), select, textarea, button, a[href], h1'))
+VISIBLE_ELEMENTS = r'''() => Array.from(document.querySelectorAll('input:not([type=hidden]), select, textarea, button, a[href], h1'))
   .filter(e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible').slice(0, 24).map(e => ({
     role: e.getAttribute('role') || (e.tagName === 'INPUT' ? e.type : e.tagName.toLowerCase()),
     label: (e.getAttribute('aria-label') || e.labels?.[0]?.innerText || e.innerText || e.getAttribute('placeholder') || '').trim().slice(0, 160),
-    locator: e.id ? '#' + CSS.escape(e.id) : e.getAttribute('name') ? e.localName + '[name=' + CSS.escape(e.getAttribute('name')) + ']' : ''
+    locator: e.id ? '#' + CSS.escape(e.id) : e.getAttribute('name') ? e.localName + '[name=' + CSS.escape(e.getAttribute('name')) + ']' :
+      e.localName === 'a' && /^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]*$/.test(e.getAttribute('href') || '') &&
+      document.querySelectorAll('a[href="' + e.getAttribute('href') + '"]').length === 1 ? 'a[href="' + e.getAttribute('href') + '"]' : ''
   }))'''
 
-DYNAMIC_ELEMENTS = VISIBLE_ELEMENTS.replace(
-    "button, a[href], h1", "button, a[href], h1, [role=status], [role=alert]",
+VISIBLE_ELEMENTS = VISIBLE_ELEMENTS.replace(
+    'button, a[href], h1', 'button, a[href], h1, main [id], ul[id], ol[id], [role=list][id], [role=status], [role=alert]',
 )
+
+
+async def observed_collections(evaluate, elements, redact):
+    selectors = await evaluate(COLLECTIONS_JS)
+    by_selector = {item.locator: item.id for item in elements}
+    collections = []
+    for selector in selectors:
+        if selector not in by_selector:
+            continue
+        raw = await evaluate(f'() => {{ const el = document.querySelectorAll({json.dumps(selector)});'
+                             f' return el.length === 1 ? ({COLLECTION_JS})(el[0]) : null; }}')
+        if raw:
+            complete, items, notices = decode_collection(raw)
+            if complete and items and not notices and all(item.name and item.price for item in items):
+                collections.append(CollectionEvidence(element_id=by_selector[selector], items=[
+                    item.model_copy(update={'name': redact(item.name)[:160], 'price': redact(item.price)[:50]}) for item in items
+                ]))
+    return collections
 
 
 async def explore_dynamic(target, settings, navigation, emit, redact) -> Observation:
@@ -48,7 +69,7 @@ async def explore_dynamic(target, settings, navigation, emit, redact) -> Observa
                     raise TaskError(f'目标网页返回 HTTP {response.status}。' if response else '没有目标页面响应。')
                 await page.locator('h1, form, [role=main], button').first.wait_for(timeout=3500)
                 boundary.same_origin(page.url)
-                items = await page.evaluate(DYNAMIC_ELEMENTS)
+                items = await page.evaluate(VISIBLE_ELEMENTS)
                 observation = Observation(
                     url=redact(page.url), status=response.status, title=redact(await page.title())[:240],
                     excerpt=redact((await page.locator('body').inner_text())[:3000]),
@@ -56,6 +77,7 @@ async def explore_dynamic(target, settings, navigation, emit, redact) -> Observa
                               for i, item in enumerate(items, 1)], screenshot_step=1,
                     agent_summary='已读取隔离浏览器中 JavaScript 渲染后的页面。',
                 )
+                observation.collections = await observed_collections(page.evaluate, observation.elements, redact)
                 emit('browser', {'step': 1, 'action': 'observe_dynamic', 'message': '已观察实际渲染的页面及控件', 'url': observation.url})
                 emit('screenshot', {'step': 1, 'png': await page.screenshot(timeout=3000)})
                 if navigation:
@@ -167,6 +189,10 @@ async def explore(target: str, settings, directory: Path, emit, redact) -> Obser
             items = json.loads(await page.evaluate(VISIBLE_ELEMENTS))
             observation.elements = [EvidenceElement(id=f'E{i}', **{key: redact(value) for key, value in item.items()})
                                     for i, item in enumerate(items, 1)]
+            async def eval_json(expression):
+                return json.loads(await page.evaluate(expression))
+
+            observation.collections = await observed_collections(eval_json, observation.elements, redact)
             emit('screenshot', {'step': step, 'png': await browser.take_screenshot()})
             observation.screenshot_step = step
 

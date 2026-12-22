@@ -3,8 +3,11 @@ import asyncio
 import pytest
 
 from agentflow.core.llm import TaskError
-from agentflow.qa_execution import Blocked, BrowserAction, CaseDraft, check_network, pytest_script, run_case, validate_case
-from agentflow.qa_page import PageBoundary, authorized_url, relative_url
+from agentflow.qa_execution import (
+    Blocked, BrowserAction, CaseDraft, check_network, compile_reviewed_case, normalize_plan_paths, pytest_script,
+    repair_preserves_assertions, repair_preserves_legacy_targets, run_case, validate_case,
+)
+from agentflow.qa_page import PageBoundary, authorized_url, plan_path, relative_url
 from agentflow.qa_schema import Evidence, TestCase as DesignCase
 from agentflow.settings import Settings
 
@@ -36,6 +39,21 @@ def test_dynamic_url_navigation_and_form_use_independent_consent():
         boundary.arm('post', 'https://example.com/form-other')
 
 
+def test_confirmed_local_read_form_has_a_narrow_boundary():
+    target = 'http://127.0.0.1:8765/products'
+    guarded = PageBoundary(target, Settings(), None, allow_submit=True)
+    guarded.arm('get', target)
+    assert guarded.armed == ('GET', target)
+    for method, url in [('get', TARGET), ('get', target + '?q=unsafe'), ('post', target)]:
+        with pytest.raises(TaskError):
+            guarded.arm(method, url)
+    with pytest.raises(TaskError):
+        PageBoundary(target, Settings(), None).arm('get', target)
+    assert plan_path(target, target + '?q=box#results', Settings()) == '/products?q=box#results'
+    with pytest.raises(TaskError):
+        plan_path(target, 'http://127.0.0.1:8767/products', Settings())
+
+
 def sample():
     evidence = Evidence.model_validate({
         'requirements': [{'id': 'R1', 'source_id': 'U1', 'title': '密码规则', 'quote': '密码 6 至 12 字符。',
@@ -58,6 +76,67 @@ def sample():
         'assertions': [{'op': 'value', 'selector': '#password', 'expected': 'Abc123'}],
     })
     return evidence, design, draft
+
+
+def test_compiler_binds_empty_value_and_list_check_without_reinterpreting_prose():
+    evidence, design, _ = sample()
+    design.boundary = None
+    design.type = 'normal'
+    design.data = '密码=（空）'
+    design.steps[0].element_id = 'E1'
+    design.expected = '本段说明中的“引号”不是单独断言。'
+    design.assertions[0].value = ''
+    design.assertions[0].element_id = 'E1'
+    draft = compile_reviewed_case(design, evidence, TARGET, Settings(), False)
+    assert draft.steps[0].op == 'clear'
+    assert not validate_case(draft, design, evidence, TARGET, Settings()).issues
+    draft.assertions[0].expected = 'invented'
+    assert any('预期值' in issue for issue in validate_case(draft, design, evidence, TARGET, Settings()).issues)
+
+
+def test_exploration_accepts_observation_but_not_form_submission():
+    evidence, design, _ = sample()
+    design.expected_basis, design.requirement_ids = 'assumption', []
+    design.steps[0].element_id = 'E1'
+    assert compile_reviewed_case(design, evidence, TARGET, Settings(), False) is None
+    draft = compile_reviewed_case(design, evidence, TARGET, Settings(), True)
+    checked = validate_case(draft, design, evidence, TARGET, Settings(), 'exploration')
+    assert checked.observation_only and not checked.issues and not checked.assertions
+    draft.steps.append(BrowserAction(op='submit', selector='#submit'))
+    assert any('不提交' in issue for issue in validate_case(draft, design, evidence, TARGET, Settings(), 'exploration').issues)
+
+
+@pytest.mark.parametrize('change', ['deleted', 'different_value', 'different_operator', 'longer_wait', 'locator_only'])
+def test_repair_cannot_drop_or_change_confirmed_checks(change):
+    _, _, original = sample()
+    retry = original.model_copy(deep=True)
+    if change == 'deleted':
+        retry.assertions.clear()
+    elif change == 'different_value':
+        retry.assertions[0].expected = 'different'
+    elif change == 'different_operator':
+        retry.assertions[0].op = 'contains'
+    elif change == 'longer_wait':
+        retry.assertions[0].timeout_ms += 1
+    else:
+        retry.assertions[0].selector = '#corrected'
+    assert repair_preserves_assertions(original, retry) == (change == 'locator_only')
+    original.steps = [BrowserAction(op='navigate', value=TARGET + '?q=case')]
+    assert normalize_plan_paths(original, TARGET, Settings()).steps[0].value == '/login?q=case'
+
+
+def test_legacy_locator_repair_needs_the_original_observed_anchor():
+    evidence, design, raw = sample()
+    design.assertions[0].element_id = 'E1'
+    original = validate_case(raw, design, evidence, TARGET, Settings())
+    corrected = original.model_copy(deep=True)
+    original.assertions[0].selector = '#not-observed'
+    assert repair_preserves_legacy_targets(original, corrected, evidence)
+    corrected.assertions[0].selector = '#wrong-control'
+    assert not repair_preserves_legacy_targets(original, corrected, evidence)
+    original.source.assertions[0].element_id = ''
+    corrected.assertions[0].selector = '#password'
+    assert not repair_preserves_legacy_targets(original, corrected, evidence)
 
 
 def test_script_plan_retains_reviewed_boundary_and_full_input():

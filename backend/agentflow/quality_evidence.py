@@ -5,12 +5,15 @@ from collections import Counter
 from urllib.parse import urlsplit
 
 from agentflow.agents.knowledge_agent import compact
+from agentflow.qa_collections import COLLECTION_OPS, CollectionExpectation, CollectionItem, assess_collection
 from agentflow.qa_execution import BrowserAction, CaseDraft, SELECTOR, field_key, input_bindings
 from agentflow.qa_schema import Evidence, TestCase
 
 
 def assertion_key(row):
     op = row.get('op')
+    if op in COLLECTION_OPS:
+        return op, row.get('selector', ''), row.get('expected', ''), repr(row.get('collection'))
     return op, row.get('selector', ''), op if op in {'visible', 'hidden', 'invalid'} else row.get('expected', '')
 
 
@@ -24,9 +27,26 @@ def genuine_assertions(run, row):
             or [(step.get('op'), step.get('selector', '')) for step in steps[1:]] !=
             [(step.get('op'), step.get('selector', '')) for step in planned.get('steps', [])]):
         return []
+    def matches(item):
+        actual, expected = item['actual'], item.get('expected', '')
+        if item['op'] in COLLECTION_OPS:
+            snapshot = item.get('collection_actual')
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get('complete'), bool):
+                return False
+            try:
+                passed, _ = assess_collection(item['op'], CollectionExpectation.model_validate(item['collection']),
+                                              snapshot['complete'], [CollectionItem.model_validate(x) for x in snapshot['items']],
+                                              snapshot['notices'])
+            except (KeyError, TypeError, ValueError):
+                return False
+            return item['passed'] == passed
+        if item['op'] in {'contains', 'excludes'}:
+            present = ' '.join(expected.split()) in ' '.join(actual.split())
+            return not item.get('actual_truncated') and item['passed'] == (present == (item['op'] == 'contains'))
+        return item['passed'] == (actual == expected)
+
     return [item for item in row.get('checks', []) if assertion_key(item) in keys
-            and isinstance(item.get('passed'), bool) and 'actual' in item
-            and item['passed'] == (item['actual'] == item.get('expected'))]
+            and isinstance(item.get('passed'), bool) and 'actual' in item and matches(item)]
 
 
 def verified_defect_cases(run):
